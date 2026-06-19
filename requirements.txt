@@ -1,0 +1,7 @@
+torch
+torchaudio
+transformers
+pyannote.audio
+torchcodec
+gigaam
+openai==1.57.0

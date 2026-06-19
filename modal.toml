@@ -1,0 +1,9 @@
+[app]
+app_name = "video2text-ru"
+
+[secrets]
+# Create Modal secrets before running:
+#   export NEBIUS_API_KEY="your-nebius-key"
+#   export HF_TOKEN="your-huggingface-token"
+#   modal secret create nebius-secret NEBIUS_API_KEY="$NEBIUS_API_KEY"
+#   modal secret create hf-secret HF_TOKEN="$HF_TOKEN"
