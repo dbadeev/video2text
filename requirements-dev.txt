@@ -1,0 +1,4 @@
+pytest
+jiwer
+numpy
+soundfile
