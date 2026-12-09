@@ -1,78 +1,86 @@
+import logging
 import tempfile
 from pathlib import Path
 
 import modal
-
 from app import app
 from preprocessor import extract_audio, split_audio_by_segments
 from vad import VADProcessor
 from asr import GigaAMInference
 from splitter import process_long_text
 
-@app.local_entrypoint()
-def main(video_path: str, output_path: str = "output.txt"):
-    """Run the full video-to-text pipeline.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-7s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 
-    Usage:
-        modal run pipeline.py --video-path /path/to/video.mp4
+
+@app.local_entrypoint()
+def main(
+    video_path: str,
+    output_path: str = "output.txt",
+    mode: str = "both",         # "punctuation" | "clean" | "both"
+):
     """
+    Полный пайплайн video → текст.
+
+    Использование:
+        modal run pipeline.py --video-path lecture.mp4
+        modal run pipeline.py --video-path lecture.mp4 --mode clean
+    """
+    output = Path(output_path)
+
     with tempfile.TemporaryDirectory() as tmp_dir:
         audio_path = str(Path(tmp_dir) / "audio.wav")
 
-        # Stage 1: Extract audio
-        print("[1/4] Extracting audio from video...")
+        # ── Этап 1: Извлечение аудио ──────────────────────────────────
+        logger.info("\n[1/4] Извлечение аудио из видео...")
         extract_audio(video_path, audio_path)
 
-        # Stage 2: Diarization
-        print("[2/4] Running speaker diarization...")
-        vad = VADProcessor()
-
-        # Читаем локальный файл в память
+        # ── Этап 2: VAD (Silero, CPU) ─────────────────────────────────
+        logger.info("\n[2/4] Детекция речевых сегментов (Silero VAD)...")
         with open(audio_path, "rb") as f:
             audio_bytes = f.read()
 
-        # Отправляем байты в облако
-        segments = vad.diarize.remote(audio_bytes)
-        print(f"  Found {len(segments)} segments")
+        vad = VADProcessor()
+        segments = vad.detect_speech.remote(audio_bytes)
+        logger.info(f"\n  Найдено сегментов: {len(segments)}")
 
-        # Stage 3: ASR
-        print("[3/4] Transcribing audio chunks...")
+        # ── Этап 3: ASR (GigaAM v3, параллельно) ─────────────────────
+        logger.info("\n[3/4] Транскрибация чанков (GigaAM v3, parallel map)...")
         chunk_paths = split_audio_by_segments(audio_path, segments, tmp_dir)
-        asr = GigaAMInference()
-        # Читаем все локальные аудио-чанко в память
+
         chunk_bytes_list = []
         for path in chunk_paths:
             with open(path, "rb") as f:
                 chunk_bytes_list.append(f.read())
 
-        # Отправляем массив байтов в облако
-        transcriptions = asr.transcribe_chunks.remote(chunk_bytes_list)
+        asr = GigaAMInference()
+        # Параллельная обработка через Modal .map()
+        transcriptions = list(asr.transcribe_single.map(chunk_bytes_list))
 
-        # Разворачиваем возможные вложенные списки и фильтруем пустоты
-        flat_texts = []
-        for t in transcriptions:
-            if isinstance(t, list):
-                # Если это длинный фрагмент (список словарей)
-                for sub_t in t:
-                    if isinstance(sub_t, dict) and "text" in sub_t and sub_t["text"]:
-                        flat_texts.append(sub_t["text"])
-            elif isinstance(t, dict):
-                # На всякий случай, если вернется одиночный словарь
-                if "text" in t and t["text"]:
-                    flat_texts.append(t["text"])
-            elif isinstance(t, str) and t:
-                # Если это обычная строка (короткий фрагмент)
-                flat_texts.append(t)
+        raw_text = " ".join(t for t in transcriptions if t)
+        logger.info(f"  Распознано слов: {len(raw_text.split())}")
 
-        raw_text = " ".join(flat_texts)
+        # ── Этап 4: Постобработка LLM ─────────────────────────────────
+        logger.info(f"\n[4/4] Постобработка текста (mode={mode!r})...")
+        results = process_long_text.remote(raw_text, mode=mode)
 
-        # Stage 4: LLM sentence splitting
-        print("[4/4] Splitting into sentences via Nebius LLM...")
-        # from splitter import process_long_text
+        # ── Запись результатов ────────────────────────────────────────
+        stem = output.stem
+        suffix = output.suffix or ".txt"
+        parent = output.parent
 
-        final_text = process_long_text.remote(raw_text)
-        # final_text = process_long_text(raw_text)
+        if "punctuation" in results:
+            p = parent / f"{stem}_punctuation{suffix}"
+            p.write_text(results["punctuation"], encoding="utf-8")
+            logger.info(f"  Сохранён (с пунктуацией):    {p}")
 
-        # Write output
-        Path(output_path).write_text(final_text, encoding="utf-8")
-        print(f"Done! Output saved to {output_path}")
+        if "clean" in results:
+            p = parent / f"{stem}_clean{suffix}"
+            p.write_text(results["clean"], encoding="utf-8")
+            logger.info(f"  Сохранён (очищенный):        {p}")
+
+        logger.info("Готово.")

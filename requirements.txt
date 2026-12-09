@@ -1,7 +1,16 @@
-torch
-torchaudio
-transformers
-pyannote.audio
-torchcodec
-gigaam
-openai==1.57.0
+# ── Core runtime ──────────────────────────────────────────────────────
+modal==1.4.2
+openai==1.91.0
+
+# ── ASR ───────────────────────────────────────────────────────────────
+# gigaam extras: longform тянет torch==2.6.0, pyannote.audio==4.0, torchcodec==0.10
+# Установка без фиксации версии гарантирует загрузку актуального релиза gigaam,
+# в котором добавлена поддержка моделей GigaAM v3 (например, v3_e2e_rnnt)
+gigaam[torch,longform]
+
+# ── VAD (Silero — лёгкий, без GPU) ───────────────────────────────────
+silero-vad==6.0.0
+
+# ── Audio ─────────────────────────────────────────────────────────────
+# ffmpeg ставится через apt в Modal-образе, не через pip
+soundfile==0.13.1

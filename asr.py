@@ -1,89 +1,60 @@
 import modal
+from app import app, ASR_IMAGE
 
-# Импортируем HF_SECRET (если его там еще не было)
-from app import app, ASR_IMAGE, HF_SECRET
-
+# v3_e2e_rnnt: встроенная пунктуация + нормализация + word timestamps
+GIGAAM_MODEL = "v3_e2e_rnnt"
 
 @app.cls(
-    # Добавляем .add_local_file() прямо к образу, как мы делали в vad.py
-    image=ASR_IMAGE.add_local_file("app.py", remote_path="/root/app.py"),
-    gpu="L4",
+    image=ASR_IMAGE,
+    gpu=["L4", "A10G"],
     timeout=600,
-# Прокидываем токен в контейнер транскрибации
-    secrets=[HF_SECRET]
+    # min_containers=1,
+    max_containers=2,
 )
 class GigaAMInference:
     @modal.enter()
     def load_model(self):
-        import os
         import gigaam
-        import huggingface_hub.file_download
-
-        # 1. Принудительно устанавливаем переменную окружения, чтобы gigaam ее точно нашел
-        if "HF_TOKEN" not in os.environ:
-            # Убедитесь, что ваш секрет в Modal называется именно HF_TOKEN
-            # В Modal секреты, переданные в secrets=[...], автоматически становятся переменными окружения,
-            # но мы делаем двойную страховку
-            pass
-
-            # 2. Оставляем наш рабочий хак для скачивания
-        orig_download = huggingface_hub.file_download.hf_hub_download
-
-        def patched_download(*args, **kwargs):
-            if 'use_auth_token' in kwargs:
-                kwargs['token'] = kwargs.pop('use_auth_token')
-            return orig_download(*args, **kwargs)
-
-        huggingface_hub.file_download.hf_hub_download = patched_download
-
-        # 3. Загружаем модель
-        self.model = gigaam.load_model("v2_rnnt")
+        # fp16_encoder=True — FP16 на GPU для скорости
+        # use_flash=False — flash_attn опционален
+        self.model = gigaam.load_model(GIGAAM_MODEL, fp16_encoder=True, use_flash=False)
+        print(f"Загружена модель: {GIGAAM_MODEL}")
+        if hasattr(self.model, "encoder"):
+            print(f"Количество слоев Conformer: {len(self.model.encoder.layers)}")
 
     @modal.method()
-    def transcribe_chunks(self, chunks_data: list[bytes]) -> list[str]:
+    def transcribe_single(self, chunk_bytes: bytes) -> str:
+        """
+        Транскрибировать один аудио-чанк (bytes → str).
+        Совместим с modal .map() для параллельной обработки.
+        """
         import os
         import tempfile
 
-        transcriptions = []
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
+            tmp.write(chunk_bytes)
+            tmp_path = tmp.name
 
-        for chunk_bytes in chunks_data:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
-                tmp.write(chunk_bytes)
-                cloud_tmp_path = tmp.name
-
-            try:
-                # 1. Сначала пробуем стандартный метод (быстро и без внутренней нарезки)
-                text = self.model.transcribe(cloud_tmp_path)
-
-            except ValueError as e:
-                if "Too long" in str(e):
-                    try:
-                        # 2. Если кусок длинный, включаем тяжелую артиллерию
-                        text = self.model.transcribe_longform(cloud_tmp_path)
-                    except RuntimeError as re:
-                        if "0 elements" in str(re) or "ambiguous" in str(re):
-                            text = ""
-                        else:
-                            raise re
-                else:
-                    raise e
-
-            except RuntimeError as e:
-                # 3. Если кусок микроскопический (доли секунды)
-                if "0 elements" in str(e) or "ambiguous" in str(e):
-                    text = ""
-                else:
-                    raise e
-
-            finally:
-                if os.path.exists(cloud_tmp_path):
-                    os.remove(cloud_tmp_path)
-
-            transcriptions.append(text)
-
-        return transcriptions
-
-    @modal.method()
-    def transcribe_single(self, audio_path: str) -> str:
-        """Transcribe a single audio file."""
-        return self.model.transcribe(audio_path)
+        try:
+            duration = len(chunk_bytes) / (16000 * 2)  # ~оценка для 16kHz/16bit
+            print(f"[ASR] Транскрибируем чанк ~{duration:.1f}s ({len(chunk_bytes) // 1024}KB)")
+            result = self.model.transcribe(tmp_path)
+            text = result.text if result.text else ""
+            print(f"[ASR] Результат: {text[:60]}{'...' if len(text) > 60 else ''}")
+            return text
+        except ValueError as e:
+            if "Too long" in str(e):
+                print("[ASR] Чанк > 25s, используем longform...")
+                lf_result = self.model.transcribe_longform(tmp_path)
+                texts = [seg.text for seg in lf_result.segments if seg.text]
+                return " ".join(texts)
+            raise
+        except RuntimeError as e:
+            err = str(e)
+            if "0 elements" in err or "ambiguous" in err:
+                print("[ASR] Пропущен пустой/слишком короткий чанк")
+                return ""
+            raise
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
